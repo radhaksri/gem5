@@ -281,8 +281,9 @@ AMDGPUVM::retryFaultEnabled(uint16_t vmid) const
 {
     if (vmid >= AMDGPU_VM_COUNT)
         return false;
-    // VM_CONTEXTn_CNTL bit 7 = RETRY_PERMISSION_OR_INVALID_PAGE_FAULT.
-    return bits(contextCntl[vmid], 7, 7);
+    // Sticky arming: set the first time the driver wrote VM_CONTEXTn_CNTL bit 7
+    // (RETRY_PERMISSION_OR_INVALID_PAGE_FAULT) for this VMID. See header.
+    return (contextRetryArmed >> vmid) & 1;
 }
 
 void
@@ -307,20 +308,31 @@ AMDGPUVM::setFaultStatus(uint16_t vmid, Addr fault_addr, bool write,
             vmid, fault_addr, write, faultStatus);
 }
 
-void
-AMDGPUVM::writeMMIOGfx940(PacketPtr pkt, Addr offset)
+bool
+AMDGPUVM::writeMMIOGfx940Fault(PacketPtr pkt, Addr offset)
 {
+    if (gpuDevice->getGfxVersion() != GfxVersion::gfx942)
+        return false;
+
     // Capture per-context retry-fault arming (VM_CONTEXTn_CNTL bit 7) and the
-    // L2 fault-enable control. These gate whether the GPU raises recoverable
-    // (xnack+) faults. See xnack-s4-fault-contract.md.
+    // L2 fault-enable control. GFXHUB only (GRBM aperture) — MMHUB writes at the
+    // same dword offsets must not clobber these, since compute (xnack+) faults
+    // are GFXHUB faults. See xnack-s4-fault-contract.md.
     if (offset >= MI300X_VM_CONTEXT0_CNTL &&
         offset < (Addr)(MI300X_VM_CONTEXT0_CNTL + AMDGPU_VM_COUNT)) {
-        contextCntl[offset - MI300X_VM_CONTEXT0_CNTL] = pkt->getLE<uint32_t>();
-        return;
+        uint32_t idx = offset - MI300X_VM_CONTEXT0_CNTL;
+        uint32_t v = pkt->getLE<uint32_t>();
+        contextCntl[idx] = v;
+        if (bits(v, 7, 7))
+            contextRetryArmed |= (1u << idx); // sticky (see header)
+        DPRINTF(AMDGPUDevice, "GFXHUB CONTEXT%d_CNTL=%#x retry_bit7=%d "
+                "armedMask=%#x\n", (int)idx, v, (int)bits(v, 7, 7),
+                contextRetryArmed);
+        return true;
     }
     if (offset == MI300X_VM_L2_PROTECTION_FAULT_CNTL) {
         faultCntl = pkt->getLE<uint32_t>();
-        return;
+        return true;
     }
     // xnack+ retry trigger: a VM_INVALIDATE_ENGn_REQ write means the driver has
     // (re)installed PTEs and flushed the TLB, so re-run any parked page walks.
@@ -331,9 +343,15 @@ AMDGPUVM::writeMMIOGfx940(PacketPtr pkt, Addr offset)
         for (auto *t : gpu_tlbs) {
             t->getWalker()->retryParkedWalks();
         }
-        // Fall through so any existing invalidate side-effects still run.
+        // Not "handled": let writeMMIO run any existing invalidate side-effects.
     }
 
+    return false;
+}
+
+void
+AMDGPUVM::writeMMIOGfx940(PacketPtr pkt, Addr offset)
+{
     switch (offset) {
       // VMID0 MMIOs
       case MI300X_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32:

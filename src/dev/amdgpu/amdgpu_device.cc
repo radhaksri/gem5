@@ -709,7 +709,11 @@ AMDGPUDevice::writeMMIO(PacketPtr pkt, Addr offset)
 
     if (aperture == gpuvm.getMMIORange(GRBM_MMIO_RANGE)) {
         DPRINTF(AMDGPUDevice, "GRBM base\n");
-        gpuvm.writeMMIO(pkt, aperture_offset >> GRBM_OFFSET_SHIFT);
+        Addr reg = aperture_offset >> GRBM_OFFSET_SHIFT;
+        // gfx942 GFXHUB fault/retry registers must be captured here (GRBM
+        // aperture) so MMHUB writes at the same offsets don't clobber them.
+        if (!gpuvm.writeMMIOGfx940Fault(pkt, reg))
+            gpuvm.writeMMIO(pkt, reg);
     } else if (aperture == gpuvm.getMMIORange(IH_MMIO_RANGE)) {
         DPRINTF(AMDGPUDevice, "IH base\n");
         deviceIH->writeMMIO(pkt, aperture_offset >> IH_OFFSET_SHIFT);

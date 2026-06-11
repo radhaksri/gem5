@@ -273,6 +273,12 @@ class AMDGPUVM : public Serializable
     uint32_t faultAddrHi = 0;
     uint32_t faultCntl = 0;
     std::array<uint32_t, AMDGPU_VM_COUNT> contextCntl = {};
+    // Sticky per-VMID retry-arming bitmask. MI300X has 8 XCDs whose per-XCC
+    // GFXHUB CONTEXT*_CNTL registers all alias to one register in gem5's
+    // single-GC model, so the driver's later (disabling) writes for other
+    // instances would otherwise clobber the arming for the active XCC. Once any
+    // write arms retry (bit 7) for a VMID we keep it armed.
+    uint32_t contextRetryArmed = 0;
 
     /** True if the driver armed retry (recoverable) faults for this context. */
     bool retryFaultEnabled(uint16_t vmid) const;
@@ -288,6 +294,15 @@ class AMDGPUVM : public Serializable
      * Returns true if the offset was a fault register and the packet was set.
      */
     bool readMMIOGfx940Fault(PacketPtr pkt, Addr offset);
+
+    /**
+     * Write handler for the gfx942 GFXHUB fault/retry registers (CONTEXT*_CNTL
+     * arming, L2 fault CNTL, VM_INVALIDATE REQ). Called only from the GRBM
+     * aperture path so MMHUB writes at the same dword offsets do not clobber the
+     * GFXHUB retry-arming state (compute faults are GFXHUB faults). Returns true
+     * if the offset was handled.
+     */
+    bool writeMMIOGfx940Fault(PacketPtr pkt, Addr offset);
 
     /**
      * Methods for resolving apertures
