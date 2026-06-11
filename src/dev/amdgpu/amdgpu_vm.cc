@@ -239,9 +239,79 @@ AMDGPUVM::writeMMIOGfx900(PacketPtr pkt, Addr offset)
     }
 }
 
+bool
+AMDGPUVM::readMMIOGfx940Fault(PacketPtr pkt, Addr offset)
+{
+    if (gpuDevice->getGfxVersion() != GfxVersion::gfx942)
+        return false;
+
+    switch (offset) {
+      case MI300X_VM_L2_PROTECTION_FAULT_STATUS:
+        pkt->setLE<uint32_t>(faultStatus);
+        DPRINTF(AMDGPUDevice, "Read VM_L2_PROTECTION_FAULT_STATUS %#x\n",
+                faultStatus);
+        return true;
+      case MI300X_VM_L2_PROTECTION_FAULT_ADDR_LO32:
+        pkt->setLE<uint32_t>(faultAddrLo);
+        return true;
+      case MI300X_VM_L2_PROTECTION_FAULT_ADDR_HI32:
+        pkt->setLE<uint32_t>(faultAddrHi);
+        return true;
+      case MI300X_VM_L2_PROTECTION_FAULT_CNTL:
+        pkt->setLE<uint32_t>(faultCntl);
+        return true;
+      default:
+        return false;
+    }
+}
+
+bool
+AMDGPUVM::retryFaultEnabled(uint16_t vmid) const
+{
+    if (vmid >= AMDGPU_VM_COUNT)
+        return false;
+    // VM_CONTEXTn_CNTL bit 7 = RETRY_PERMISSION_OR_INVALID_PAGE_FAULT.
+    return bits(contextCntl[vmid], 7, 7);
+}
+
+void
+AMDGPUVM::setFaultStatus(uint16_t vmid, Addr fault_addr, bool write,
+                         uint32_t client_id)
+{
+    // Pack VM_L2_PROTECTION_FAULT_STATUS (gc_9_4_3): VMID@20, RW@18, CID@9.
+    // The driver's ISR reads CID/RW from this register for logging; the retry
+    // decision is driven by the IH cookie's retry bit, not by these bits.
+    uint32_t status = 0;
+    status |= ((uint32_t)(vmid & 0xf)) << 20;
+    status |= ((uint32_t)(write ? 1 : 0)) << 18;
+    status |= ((uint32_t)(client_id & 0x1ff)) << 9;
+    faultStatus = status;
+
+    Addr page = fault_addr >> 12;
+    faultAddrLo = (uint32_t)(page & 0xffffffff);
+    faultAddrHi = (uint32_t)((page >> 32) & 0xffffffff);
+
+    DPRINTF(AMDGPUDevice,
+            "Set VM fault status: vmid=%d addr=%#lx write=%d -> status=%#x\n",
+            vmid, fault_addr, write, faultStatus);
+}
+
 void
 AMDGPUVM::writeMMIOGfx940(PacketPtr pkt, Addr offset)
 {
+    // Capture per-context retry-fault arming (VM_CONTEXTn_CNTL bit 7) and the
+    // L2 fault-enable control. These gate whether the GPU raises recoverable
+    // (xnack+) faults. See xnack-s4-fault-contract.md.
+    if (offset >= MI300X_VM_CONTEXT0_CNTL &&
+        offset < (Addr)(MI300X_VM_CONTEXT0_CNTL + AMDGPU_VM_COUNT)) {
+        contextCntl[offset - MI300X_VM_CONTEXT0_CNTL] = pkt->getLE<uint32_t>();
+        return;
+    }
+    if (offset == MI300X_VM_L2_PROTECTION_FAULT_CNTL) {
+        faultCntl = pkt->getLE<uint32_t>();
+        return;
+    }
+
     switch (offset) {
       // VMID0 MMIOs
       case MI300X_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32:

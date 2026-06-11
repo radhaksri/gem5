@@ -532,7 +532,11 @@ AMDGPUDevice::readMMIO(PacketPtr pkt, Addr offset)
         nbio.readMMIO(pkt, aperture_offset);
     } else if (aperture == gpuvm.getMMIORange(GRBM_MMIO_RANGE)) {
         DPRINTF(AMDGPUDevice, "GRBM base\n");
-        gpuvm.readMMIO(pkt, aperture_offset >> GRBM_OFFSET_SHIFT);
+        Addr reg = aperture_offset >> GRBM_OFFSET_SHIFT;
+        // gfx942 GFXHUB fault registers must be resolved here (GRBM aperture)
+        // because some offsets collide with gfx900 MMHUB regs in readMMIO.
+        if (!gpuvm.readMMIOGfx940Fault(pkt, reg))
+            gpuvm.readMMIO(pkt, reg);
     } else if (aperture == gpuvm.getMMIORange(GFX_MMIO_RANGE)) {
         DPRINTF(AMDGPUDevice, "GFX base\n");
         gfx.readMMIO(pkt, aperture_offset);
@@ -894,6 +898,33 @@ AMDGPUDevice::intrPost()
         return;
     }
     PciEndpoint::intrPost();
+}
+
+bool
+AMDGPUDevice::raiseVmFault(uint16_t vmid, uint32_t pasid, Addr fault_addr,
+                           bool write)
+{
+    // Only deliver a recoverable fault if the driver armed retry mode for this
+    // context. Otherwise the caller keeps the legacy non-recoverable behavior.
+    if (!gpuvm.retryFaultEnabled(vmid)) {
+        DPRINTF(AMDGPUDevice,
+                "VM fault vmid=%d addr=%#lx: retry not armed, not raising "
+                "recoverable fault\n", vmid, fault_addr);
+        return false;
+    }
+
+    DPRINTF(AMDGPUDevice,
+            "Raising recoverable VM fault: vmid=%d pasid=%#x addr=%#lx "
+            "write=%d\n", vmid, pasid, fault_addr, write);
+
+    // CID 0: client-id is only used by the driver for human-readable logging.
+    gpuvm.setFaultStatus(vmid, fault_addr, write, /*client_id=*/0);
+
+    // node_id 0 -> AID0/XCC0 (single-XCC model).
+    deviceIH->prepareFaultCookie(vmid, pasid, fault_addr, write,
+                                 /*node_id=*/0);
+    deviceIH->submitInterruptCookie();
+    return true;
 }
 
 void

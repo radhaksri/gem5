@@ -106,6 +106,16 @@
 #define MI300X_FB_LOCATION_TOP                                       0x63274
 #define MI300X_VM_INVALIDATE_ENG17_ACK                                0x08a6
 
+// GC 9.4.3 (MI300X) VML2 / GFXHUB page-fault + retry registers. Used for
+// xnack+ recoverable faults. Offsets from the in-guest amdgpu driver's
+// gc_9_4_3_offset.h (see xnack-s4-fault-contract.md).
+#define MI300X_VM_L2_PROTECTION_FAULT_CNTL                            0x0827
+#define MI300X_VM_L2_PROTECTION_FAULT_STATUS                          0x082b
+#define MI300X_VM_L2_PROTECTION_FAULT_ADDR_LO32                       0x082c
+#define MI300X_VM_L2_PROTECTION_FAULT_ADDR_HI32                       0x082d
+#define MI300X_VM_CONTEXT0_CNTL                                       0x0860
+#define MI300X_VM_CONTEXT1_CNTL                                       0x0861
+
 // AMD GPUs support 16 different virtual address spaces
 static constexpr int AMDGPU_VM_COUNT = 16;
 
@@ -240,6 +250,33 @@ class AMDGPUVM : public Serializable
 
     void readMMIO(PacketPtr pkt, Addr offset);
     void writeMMIO(PacketPtr pkt, Addr offset);
+
+    /**
+     * xnack+ recoverable VM fault state. VM_L2_PROTECTION_FAULT_STATUS/ADDR
+     * are populated by setFaultStatus() when the GPU raises a recoverable
+     * fault and read back by the driver's ISR. Per-context CNTL captures the
+     * driver's retry-fault arming (VM_CONTEXTn_CNTL bit 7).
+     */
+    uint32_t faultStatus = 0;
+    uint32_t faultAddrLo = 0;
+    uint32_t faultAddrHi = 0;
+    uint32_t faultCntl = 0;
+    std::array<uint32_t, AMDGPU_VM_COUNT> contextCntl = {};
+
+    /** True if the driver armed retry (recoverable) faults for this context. */
+    bool retryFaultEnabled(uint16_t vmid) const;
+
+    /** Populate the fault status/addr registers for a recoverable VM fault. */
+    void setFaultStatus(uint16_t vmid, Addr fault_addr, bool write,
+                        uint32_t client_id);
+
+    /**
+     * Read handler for the gfx942 GFXHUB fault registers. Called only from the
+     * GRBM aperture path so the register numbers are unambiguous (several
+     * collide with gfx900 MMHUB offsets in the shared readMMIO switch).
+     * Returns true if the offset was a fault register and the packet was set.
+     */
+    bool readMMIOGfx940Fault(PacketPtr pkt, Addr offset);
 
     /**
      * Methods for resolving apertures

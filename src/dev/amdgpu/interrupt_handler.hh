@@ -55,6 +55,7 @@ namespace gem5
  */
 enum soc15_ih_clientid
 {
+    SOC15_IH_CLIENTID_VMC       = 0x12,
     SOC15_IH_CLIENTID_RLC       = 0x07,
     SOC15_IH_CLIENTID_SDMA0     = 0x08,
     SOC15_IH_CLIENTID_SDMA1     = 0x09,
@@ -64,13 +65,26 @@ enum soc15_ih_clientid
     SOC15_IH_CLIENTID_SDMA5     = 0x11,
     SOC15_IH_CLIENTID_SDMA6     = 0x13,
     SOC15_IH_CLIENTID_SDMA7     = 0x18,
-    SOC15_IH_CLIENTID_GRBM_CP   = 0x14
+    SOC15_IH_CLIENTID_GRBM_CP   = 0x14,
+    // UTCL2 reports GFXHUB (compute / GC L2) VM faults — the path the driver's
+    // gmc_v9_0_process_interrupt routes to gfxhub0. Used for xnack+ recoverable
+    // page faults. See xnack-s4-fault-contract.md.
+    SOC15_IH_CLIENTID_UTCL2     = 0x1b
 };
 
 enum ihSourceId
 {
     CP_EOP                      = 181,
-    TRAP_ID                     = 224
+    TRAP_ID                     = 224,
+    // UTCL2_1_0__SRCID__FAULT / VMC_1_0__SRCID__VM_FAULT
+    VMC_UTCL2_VM_FAULT          = 0
+};
+
+// source_data_dw2 (IV src_data[1]) bits read by gmc_v9_0_process_interrupt.
+enum ihVmFaultSrcData1
+{
+    IH_VMFAULT_WRITE_BIT        = 0x20, // bit 5: write access
+    IH_VMFAULT_RETRY_BIT        = 0x80  // bit 7: recoverable (retry) fault
 };
 
 /**
@@ -175,6 +189,14 @@ class AMDGPUInterruptHandler : public DmaDevice
     void setGPUDevice(AMDGPUDevice *gpu_device) { gpuDevice = gpu_device; }
     void prepareInterruptCookie(ContextID cntxtId, uint32_t ring_id,
         uint32_t client_id, uint32_t source_id, unsigned node_id);
+    /**
+     * Enqueue a recoverable GPU VM (page) fault interrupt cookie for xnack+.
+     * Builds a UTCL2/GFXHUB fault IV the stock amdgpu driver understands:
+     * client=UTCL2, source=0, retry bit set, faulting address page-packed into
+     * source_data. Caller must follow with submitInterruptCookie().
+     */
+    void prepareFaultCookie(uint16_t vmid, uint32_t pasid, Addr fault_addr,
+        bool write, unsigned node_id);
     void submitInterruptCookie();
     void submitWritePointer();
     void intrPost();

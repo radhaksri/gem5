@@ -204,6 +204,19 @@ class AMDGPUDevice : public PciEndpoint
      */
     void intrPost();
 
+    /**
+     * Raise a recoverable (xnack+) GPU VM page fault to the guest driver.
+     * Populates the GFXHUB fault status/addr registers and posts a UTCL2 fault
+     * interrupt cookie that the unmodified amdgpu driver services via
+     * svm_range_restore_pages. Only fires if the driver armed retry faults for
+     * this VMID (VM_CONTEXTn_CNTL bit 7). Returns true if a recoverable fault
+     * was raised; false means the caller should fall back to the legacy
+     * (non-recoverable) handling. The actual translation park/retry is wired in
+     * Phase 4. See plan-xnack.md / xnack-s4-fault-contract.md.
+     */
+    bool raiseVmFault(uint16_t vmid, uint32_t pasid, Addr fault_addr,
+                      bool write);
+
     AddrRangeList getAddrRanges() const override;
 
     /**

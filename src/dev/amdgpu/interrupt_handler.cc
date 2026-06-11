@@ -119,6 +119,45 @@ AMDGPUInterruptHandler::prepareInterruptCookie(ContextID cntxt_id,
 }
 
 void
+AMDGPUInterruptHandler::prepareFaultCookie(uint16_t vmid, uint32_t pasid,
+                                           Addr fault_addr, bool write,
+                                           unsigned node_id)
+{
+    // Build an IH cookie for a recoverable GPU VM fault (xnack+). The layout
+    // matches what the unmodified amdgpu driver's gmc_v9_0_process_interrupt
+    // decodes (see xnack-s4-fault-contract.md):
+    //   client_id = UTCL2 (0x1b), source_id = 0  -> gfxhub0 path
+    //   src_data[0] (source_data_dw1) = fault_addr >> 12
+    //   src_data[1] (source_data_dw2) = (addr[47:44]) | write<<5 | retry<<7
+    AMDGPUInterruptCookie *cookie = new AMDGPUInterruptCookie();
+    memset(cookie, 0, sizeof(AMDGPUInterruptCookie));
+
+    cookie->clientId = SOC15_IH_CLIENTID_UTCL2;
+    cookie->sourceId = VMC_UTCL2_VM_FAULT;
+    cookie->ringId = 0;
+    cookie->vmId = vmid & 0xf;
+    cookie->pasid = pasid & 0xffff;
+    cookie->nodeId = node_id & 0xff;
+    cookie->timestamp_Lo = 0x40;
+
+    Addr page = fault_addr >> 12;
+    cookie->source_data_dw1 = (uint32_t)(page & 0xffffffff);
+    uint32_t dw2 = (uint32_t)((page >> 32) & 0xf); // addr bits [47:44]
+    if (write)
+        dw2 |= IH_VMFAULT_WRITE_BIT;
+    dw2 |= IH_VMFAULT_RETRY_BIT;
+    cookie->source_data_dw2 = dw2;
+
+    DPRINTF(AMDGPUDevice,
+            "IH VM fault cookie: vmid=%d pasid=%#x addr=%#lx write=%d "
+            "(dw1=%#x dw2=%#x)\n",
+            vmid, pasid, fault_addr, write,
+            cookie->source_data_dw1, cookie->source_data_dw2);
+
+    interruptQueue.push(cookie);
+}
+
+void
 AMDGPUInterruptHandler::DmaEvent::process()
 {
     if (data == 1) {
