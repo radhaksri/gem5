@@ -34,6 +34,7 @@
 #include <memory>
 
 #include "arch/amdgpu/vega/faults.hh"
+#include "dev/amdgpu/amdgpu_device.hh"
 #include "dev/amdgpu/amdgpu_vm.hh"
 #include "mem/abstract_mem.hh"
 #include "mem/packet_access.hh"
@@ -162,6 +163,10 @@ Walker::WalkerState::initState(BaseMMU::Mode _mode, Addr baseAddr, Addr vaddr,
     dataSize = 8; // 64-bit PDEs / PTEs
     nextState = PDE2;
 
+    // Remembered for xnack+ park/retry (re-issue the walk after a PTE fix).
+    walkBase = baseAddr;
+    origVaddr = vaddr;
+
     DPRINTF(GPUPTWalker, "Setup walk with base %#lx\n", baseAddr);
 
     // First level in Vega is PDE2. Calculate the address for that PDE using
@@ -211,15 +216,23 @@ Walker::WalkerState::startWalk()
             assert(walker->tlb);
 
             if (timingFault != NoFault || !entry.pte.v) {
-                warn_once("Cosim walker: faulted timing translation for "
-                          "vaddr %#lx mapped to sink",
-                          tlbPkt->req->getVaddr());
-                entry.vaddr = roundDown(tlbPkt->req->getVaddr(), PageBytes);
-                entry.paddr = 0;
-                entry.logBytes = PageShift;
-                entry.pte = 0;
-                entry.pte.r = 1;
-                entry.pte.w = 1;
+                // xnack+: try to raise a recoverable VM fault and park this
+                // walk. The driver fills the PTE and issues a VM_INVALIDATE,
+                // which re-runs the walk (see Walker::retryParkedWalks).
+                AMDGPUVM *vm = walker->gpuVM;
+                AMDGPUDevice *dev = vm ? vm->getDevice() : nullptr;
+                if (dev) {
+                    Addr vaddr = tlbPkt->req->getVaddr();
+                    uint16_t vmid = vm->vmidForBase(walkBase);
+                    bool write = (mode == BaseMMU::Write);
+                    if (dev->raiseVmFault(vmid, vaddr, write)) {
+                        walker->parkState(this);
+                        return;
+                    }
+                }
+                // Fallback: legacy sink (retry not armed / no device).
+                sinkRespond();
+                return;
             } else {
                 // Set physical page address in entry
                 entry.paddr = entry.pte.ppn << PageShift;
@@ -227,10 +240,10 @@ Walker::WalkerState::startWalk()
 
                 // Insert to TLB
                 walker->tlb->insert(entry.vaddr, entry);
-            }
 
-            // Send translation return event
-            walker->walkerResponse(this, entry, tlbPkt);
+                // Send translation return event
+                walker->walkerResponse(this, entry, tlbPkt);
+            }
         }
     }
 }
@@ -518,6 +531,61 @@ Walker::invalidatePWC()
             pwc.invalidate(&i);
         }
     }
+}
+
+void
+Walker::parkState(WalkerState *state)
+{
+    // endWalk() already removed `state` from currStates and freed its read
+    // packet; retain it here until the driver fixes the PTE. tlbPkt stays alive
+    // (it is the CU's outstanding translation request).
+    DPRINTF(GPUPTWalker, "Parking faulted walk for vaddr %#lx (parked=%lu)\n",
+            state->origVaddr, parkedStates.size() + 1);
+    parkedStates.push_back(state);
+}
+
+void
+Walker::retryParkedWalks()
+{
+    if (parkedStates.empty())
+        return;
+
+    DPRINTF(GPUPTWalker, "Retrying %lu parked walk(s) after VM invalidate\n",
+            parkedStates.size());
+
+    // The driver just installed PTEs and flushed the TLB; drop stale page-walk
+    // cache entries so the re-walk observes the new PTEs.
+    invalidatePWC();
+
+    std::list<WalkerState *> ready;
+    ready.swap(parkedStates);
+    for (auto *state : ready) {
+        if (++state->retryCount > kMaxFaultRetries) {
+            warn("xnack: walk for vaddr %#lx still faulting after %d retries; "
+                 "falling back to sink", state->origVaddr, state->retryCount);
+            state->sinkRespond();
+            continue;
+        }
+        // Re-issue the walk from scratch (initState asserts state == Ready,
+        // which holds after endWalk set nextState = Ready).
+        state->initState(state->mode, state->walkBase, state->origVaddr);
+        currStates.push_back(state);
+        state->startWalk();
+    }
+}
+
+void
+Walker::WalkerState::sinkRespond()
+{
+    warn_once("Cosim walker: faulted timing translation for vaddr %#lx "
+              "mapped to sink", tlbPkt->req->getVaddr());
+    entry.vaddr = roundDown(tlbPkt->req->getVaddr(), PageBytes);
+    entry.paddr = 0;
+    entry.logBytes = PageShift;
+    entry.pte = 0;
+    entry.pte.r = 1;
+    entry.pte.w = 1;
+    walker->walkerResponse(this, entry, tlbPkt);
 }
 
 void

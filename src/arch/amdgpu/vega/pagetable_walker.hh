@@ -105,6 +105,11 @@ class Walker : public ClockedObject
         bool timing;
         PacketPtr tlbPkt;
         int blockFragmentSize;
+        // xnack+ park/retry: remember enough to re-issue the walk from scratch
+        // after the driver installs the missing PTE.
+        Addr walkBase = 0;
+        Addr origVaddr = 0;
+        int retryCount = 0;
 
       public:
         WalkerState(Walker *_walker, PacketPtr pkt, bool is_functional = false)
@@ -134,6 +139,9 @@ class Walker : public ClockedObject
                               bool &doEndWalk, Fault &fault);
         void sendPackets();
         void endWalk();
+        // Deliver the legacy "sink" response (paddr 0) for a faulted walk when
+        // recoverable faults are unavailable or retries are exhausted.
+        void sinkRespond();
         Fault pageFault(bool present);
         uint64_t offsetFunc(Addr logicalAddr, int top, int lsb);
     };
@@ -142,6 +150,10 @@ class Walker : public ClockedObject
     // State for timing and atomic accesses (need multiple per walker in
     // the case of multiple outstanding requests in timing mode)
     std::list<WalkerState *> currStates;
+    // xnack+: walks that faulted and are awaiting the driver's PTE fix. They
+    // are re-issued by retryParkedWalks() on a VM_INVALIDATE REQ.
+    std::list<WalkerState *> parkedStates;
+    static constexpr int kMaxFaultRetries = 8;
     // State for functional accesses (only need one of these per walker)
     WalkerState funcState;
 
@@ -170,6 +182,10 @@ class Walker : public ClockedObject
     RequestorID getDevRequestor() const { return deviceRequestorId; }
 
     void invalidatePWC();
+
+    // xnack+ recoverable-fault park/retry.
+    void parkState(WalkerState *state);
+    void retryParkedWalks();
 
   protected:
     bool enable_pwc;

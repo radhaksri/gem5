@@ -126,6 +126,17 @@ AMDGPUVM::gartSize()
     return vmContext0.ptEnd - vmContext0.ptStart;
 }
 
+uint16_t
+AMDGPUVM::vmidForBase(Addr base) const
+{
+    for (uint16_t v = 1; v < AMDGPU_VM_COUNT; v++) {
+        if (vmContexts[v].ptBase == base)
+            return v;
+    }
+    // User GPU translations use VMID 1 (see vega/tlb.cc page-walk path).
+    return 1;
+}
+
 void
 AMDGPUVM::readMMIO(PacketPtr pkt, Addr offset)
 {
@@ -310,6 +321,17 @@ AMDGPUVM::writeMMIOGfx940(PacketPtr pkt, Addr offset)
     if (offset == MI300X_VM_L2_PROTECTION_FAULT_CNTL) {
         faultCntl = pkt->getLE<uint32_t>();
         return;
+    }
+    // xnack+ retry trigger: a VM_INVALIDATE_ENGn_REQ write means the driver has
+    // (re)installed PTEs and flushed the TLB, so re-run any parked page walks.
+    if (offset >= MI300X_VM_INVALIDATE_ENG0_REQ &&
+        offset < (Addr)(MI300X_VM_INVALIDATE_ENG0_REQ + kInvalidateEngineCount)) {
+        DPRINTF(AMDGPUDevice, "VM_INVALIDATE REQ %#x -> retry parked walks\n",
+                offset);
+        for (auto *t : gpu_tlbs) {
+            t->getWalker()->retryParkedWalks();
+        }
+        // Fall through so any existing invalidate side-effects still run.
     }
 
     switch (offset) {

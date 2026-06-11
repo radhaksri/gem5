@@ -115,6 +115,10 @@
 #define MI300X_VM_L2_PROTECTION_FAULT_ADDR_HI32                       0x082d
 #define MI300X_VM_CONTEXT0_CNTL                                       0x0860
 #define MI300X_VM_CONTEXT1_CNTL                                       0x0861
+// VM_INVALIDATE_ENG0_REQ (gc_9_4_3). Engines 0..17 strided by 1 (ENG17_ACK
+// 0x0895+17 == 0x08a6 confirms the base). Driver writes REQ after fixing PTEs;
+// gem5 uses it as the xnack+ retry trigger.
+#define MI300X_VM_INVALIDATE_ENG0_REQ                                 0x0883
 
 // AMD GPUs support 16 different virtual address spaces
 static constexpr int AMDGPU_VM_COUNT = 16;
@@ -219,6 +223,13 @@ class AMDGPUVM : public Serializable
     AMDGPUVM();
 
     void setGPUDevice(AMDGPUDevice *gpu_device) { gpuDevice = gpu_device; }
+    AMDGPUDevice *getDevice() const { return gpuDevice; }
+
+    /**
+     * Reverse-map a page-table base to its VMID by scanning the per-context
+     * bases. User GPU translations use VMID 1 (tlb.cc), which is the fallback.
+     */
+    uint16_t vmidForBase(Addr base) const;
 
     /**
      * Return base address of GART table in framebuffer.

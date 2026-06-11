@@ -900,9 +900,19 @@ AMDGPUDevice::intrPost()
     PciEndpoint::intrPost();
 }
 
+uint32_t
+AMDGPUDevice::getPasidForVMID(uint16_t vmid)
+{
+    for (auto &kv : idMap) {
+        if (kv.second == vmid)
+            return kv.first;
+    }
+    // Fallback: the driver's first PASID is 0x8000.
+    return 0x8000;
+}
+
 bool
-AMDGPUDevice::raiseVmFault(uint16_t vmid, uint32_t pasid, Addr fault_addr,
-                           bool write)
+AMDGPUDevice::raiseVmFault(uint16_t vmid, Addr fault_addr, bool write)
 {
     // Only deliver a recoverable fault if the driver armed retry mode for this
     // context. Otherwise the caller keeps the legacy non-recoverable behavior.
@@ -912,6 +922,8 @@ AMDGPUDevice::raiseVmFault(uint16_t vmid, uint32_t pasid, Addr fault_addr,
                 "recoverable fault\n", vmid, fault_addr);
         return false;
     }
+
+    uint32_t pasid = getPasidForVMID(vmid);
 
     DPRINTF(AMDGPUDevice,
             "Raising recoverable VM fault: vmid=%d pasid=%#x addr=%#lx "
