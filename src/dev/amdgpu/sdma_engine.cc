@@ -188,6 +188,11 @@ SDMAEngine::getDeviceAddress(Addr raw_addr)
 TranslationGenPtr
 SDMAEngine::translate(Addr vaddr, Addr size)
 {
+    // Lower bound of the high canonical user-VA region used for SVM/managed
+    // allocations. Device apertures (AGP/MMHUB) and GART-indexed offsets are
+    // all well below this, so an address at or above it is a process user VA.
+    constexpr Addr kSvmUserVaBase = 0x700000000000ULL;
+
     if (cur_vmid > 0) {
         // Only user translation is available to user queues (vmid > 0)
         return TranslationGenPtr(new AMDGPUVM::UserTranslationGen(
@@ -201,6 +206,34 @@ SDMAEngine::translate(Addr vaddr, Addr size)
         // Use MMHUB translation gen
         return TranslationGenPtr(new AMDGPUVM::MMHUBTranslationGen(
                                             &gpuDevice->getVM(), vaddr, size));
+    }
+
+    // SVM/managed-memory migration copies and poll/fence operations are issued
+    // on the kernel SDMA queue (cur_vmid == 0) but reference the owning
+    // process's user virtual addresses, which live in the high canonical
+    // user-VA region rather than in any device aperture (AGP/MMHUB) or the
+    // GART-indexed offset form produced by getGARTAddr(). When the page is
+    // present in the process page table, route through the GPUVM page-table
+    // walker (the same path compute uses, vmid 1) so it resolves via the
+    // process page tables instead of sinking in the GART aperture. The walker's
+    // functional path fatals on an unmapped page, so probe presence first and
+    // only route when it resolves; otherwise fall back to GART (prior
+    // behavior), which keeps boot-time/transient unmapped accesses from
+    // crashing the model.
+    if (vaddr >= kSvmUserVaBase) {
+        Addr base = gpuDevice->getVM().getPageTableBase(1);
+        if (base) {
+            Addr probe = vaddr;
+            unsigned logBytes;
+            bool is_system;
+            Fault fault = walker->startFunctional(
+                base, probe, logBytes, BaseMMU::Mode::Read, is_system);
+            if (fault == NoFault) {
+                return TranslationGenPtr(new AMDGPUVM::UserTranslationGen(
+                                             &gpuDevice->getVM(), walker,
+                                             /*vmid=*/1, vaddr, size));
+            }
+        }
     }
 
     // Assume GART otherwise as this is the only other translation aperture
