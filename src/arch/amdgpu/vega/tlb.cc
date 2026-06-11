@@ -1000,8 +1000,11 @@ GpuTLB::parkWrite(PacketPtr pkt)
     Addr page = roundDown(pkt->req->getVaddr(), VegaISA::PageBytes);
     int c = ++writeRetryCount[page];
     if (c > kMaxWriteRetries) {
-        panic("xnack: write to %#lx still read-only after %d retries",
-              pkt->req->getVaddr(), c);
+        // INVESTIGATION: degrade instead of panic so the sim survives and the
+        // driver's migrate-on-write behavior can be inspected via dmesg.
+        warn("xnack: write to %#lx still read-only after %d retries; dropping",
+             pkt->req->getVaddr(), c);
+        return;
     }
     parkedWrites.push_back(pkt);
 }
