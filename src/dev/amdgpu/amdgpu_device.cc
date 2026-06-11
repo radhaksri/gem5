@@ -935,15 +935,28 @@ AMDGPUDevice::raiseVmFault(uint16_t vmid, Addr fault_addr, bool write)
 
     uint32_t pasid = getPasidForVMID(vmid);
 
+    // KFD-facing VMID. gem5 models user GPU translations on VMID 1 (see
+    // vega/tlb.cc getPageTableBase(1)), but KFD reserves VMIDs 8-15 for compute
+    // (compute_vmid_bitmap = 0xFF00, first_kfd_vmid = 8). The driver's fault
+    // handler requires the IH cookie's VMID to be a compute VMID:
+    // kfd_irq_is_from_node() checks (compute_vmid_bitmap & (1 << vmid)), and
+    // with VMID 1 it returns NULL ("kfd node does not exist") so svm restore
+    // never runs. The restore itself is keyed by PASID (amdgpu_vm_handle_fault
+    // looks up the VM via xa_load(pasids, pasid)), so reporting the first KFD
+    // compute VMID lets restore proceed and update the process's page tables
+    // (which gem5 reads at VMID 1). See plan-xnack.md.
+    constexpr uint16_t KFD_FIRST_COMPUTE_VMID = 8;
+    uint16_t kfdVmid = KFD_FIRST_COMPUTE_VMID + (vmid > 0 ? vmid - 1 : 0);
+
     DPRINTF(AMDGPUDevice,
-            "Raising recoverable VM fault: vmid=%d pasid=%#x addr=%#lx "
-            "write=%d\n", vmid, pasid, fault_addr, write);
+            "Raising recoverable VM fault: vmid=%d (kfd_vmid=%d) pasid=%#x "
+            "addr=%#lx write=%d\n", vmid, kfdVmid, pasid, fault_addr, write);
 
     // CID 0: client-id is only used by the driver for human-readable logging.
-    gpuvm.setFaultStatus(vmid, fault_addr, write, /*client_id=*/0);
+    gpuvm.setFaultStatus(kfdVmid, fault_addr, write, /*client_id=*/0);
 
-    // node_id 0 -> AID0/XCC0 (single-XCC model).
-    deviceIH->prepareFaultCookie(vmid, pasid, fault_addr, write,
+    // node_id 0 -> AID0/XCC0 (interrupt_bitmap bit 0 set for XCC0).
+    deviceIH->prepareFaultCookie(kfdVmid, pasid, fault_addr, write,
                                  /*node_id=*/0);
     deviceIH->submitInterruptCookie();
     return true;
