@@ -304,6 +304,10 @@ class AMDGPUVM : public Serializable
      */
     bool writeMMIOGfx940Fault(PacketPtr pkt, Addr offset);
 
+    /** Re-run parked page walks on every registered TLB's walker (xnack+
+     *  retry). Triggered by a VM_INVALIDATE REQ or the retry-CAM doorbell. */
+    void retryAllParkedWalks();
+
     /**
      * Methods for resolving apertures
      */

@@ -539,7 +539,7 @@ Walker::parkState(WalkerState *state)
     // endWalk() already removed `state` from currStates and freed its read
     // packet; retain it here until the driver fixes the PTE. tlbPkt stays alive
     // (it is the CU's outstanding translation request).
-    DPRINTF(GPUPTWalker, "Parking faulted walk for vaddr %#lx (parked=%lu)\n",
+    DPRINTF(GPUPTWalker, "Parking faulted walk vaddr=%#lx (parked=%lu)\n",
             state->origVaddr, parkedStates.size() + 1);
     parkedStates.push_back(state);
 }
@@ -547,10 +547,22 @@ Walker::parkState(WalkerState *state)
 void
 Walker::retryParkedWalks()
 {
+    // Defer the actual re-walk to the event queue. This is called from inside
+    // the MMIO/doorbell handler (driver VM_INVALIDATE or retry-CAM doorbell);
+    // re-walking synchronously here would re-enter the walk/TLB/CU stack from
+    // within that handler.
+    if (parkedStates.empty() || retryEvent.scheduled())
+        return;
+    schedule(retryEvent, curTick());
+}
+
+void
+Walker::doRetryParkedWalks()
+{
     if (parkedStates.empty())
         return;
 
-    DPRINTF(GPUPTWalker, "Retrying %lu parked walk(s) after VM invalidate\n",
+    DPRINTF(GPUPTWalker, "doRetryParkedWalks: %lu parked walk(s)\n",
             parkedStates.size());
 
     // The driver just installed PTEs and flushed the TLB; drop stale page-walk

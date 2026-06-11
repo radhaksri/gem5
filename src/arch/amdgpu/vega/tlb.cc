@@ -64,7 +64,9 @@ GpuTLB::GpuTLB(const VegaGPUTLBParams &p)
     :  ClockedObject(p), walker(p.walker),
       gpuDevice(p.gpu_device), size(p.size), stats(this),
       cleanupEvent([this]{ cleanup(); }, name(), false,
-                   Event::Maximum_Pri)
+                   Event::Maximum_Pri),
+      writeRetryEvent([this]{ doRetryParkedWrites(); },
+                      name() + ".writeRetry")
 {
     assoc = p.assoc;
     assert(assoc <= size);
@@ -540,6 +542,36 @@ GpuTLB::handleTranslationReturn(Addr virt_page_addr,
             "while paddr was %#x.\n", local_entry->vaddr,
             local_entry->paddr);
 
+    // xnack+: a write to a read-only page (HMM read-then-write upgrade) is a
+    // recoverable fault. Raise a write fault and park the access; the driver
+    // upgrades the PTE to writable and rings the retry doorbell, after which
+    // the access is re-issued (see retryParkedWrites). Without this the access
+    // would hit the fatal in pagingProtectionChecks.
+    if (mode == BaseMMU::Write && !local_entry->writable() && gpuDevice) {
+        AMDGPUVM &vm = gpuDevice->getVM();
+        uint16_t vmid = vm.vmidForBase(vm.getPageTableBase(1));
+        if (gpuDevice->raiseVmFault(vmid, vaddr, /*write=*/true)) {
+            DPRINTF(GPUTLB, "write-protect fault parked vaddr=%#lx PTE=%#lx\n",
+                 vaddr, (uint64_t)local_entry->pte);
+            parkWrite(pkt);
+            // Free this translation attempt's bookkeeping (TLBEvent +
+            // outstandingReqs) without responding; the re-issued access will
+            // create fresh state.
+            cleanupQueue.push(virt_page_addr);
+            if (!cleanupEvent.scheduled())
+                schedule(cleanupEvent, curTick());
+            return;
+        }
+    } else if (mode == BaseMMU::Write) {
+        // Write succeeded (writable now) — clear any retry bookkeeping and
+        // drain any same-page writes that were deferred while this one was in
+        // flight. cleanupEvent (Maximum_Pri) frees this page's return event
+        // before the (default-pri) write-retry event runs this tick.
+        writeRetryCount.erase(roundDown(vaddr, VegaISA::PageBytes));
+        if (!parkedWrites.empty())
+            retryParkedWrites();
+    }
+
     pagingProtectionChecks(pkt, local_entry, mode);
     int page_size = local_entry->size();
     Addr paddr = local_entry->paddr + (vaddr & (page_size - 1));
@@ -960,6 +992,59 @@ GpuTLB::MemSidePort::recvReqRetry()
     // No retries should reach the TLB. The retries
     // should only reach the TLBCoalescer.
     panic("recvReqRetry called");
+}
+
+void
+GpuTLB::parkWrite(PacketPtr pkt)
+{
+    Addr page = roundDown(pkt->req->getVaddr(), VegaISA::PageBytes);
+    int c = ++writeRetryCount[page];
+    if (c > kMaxWriteRetries) {
+        panic("xnack: write to %#lx still read-only after %d retries",
+              pkt->req->getVaddr(), c);
+    }
+    parkedWrites.push_back(pkt);
+}
+
+void
+GpuTLB::retryParkedWrites()
+{
+    // Defer to the event queue: this is called from the MMIO/doorbell handler.
+    if (parkedWrites.empty() || writeRetryEvent.scheduled())
+        return;
+    schedule(writeRetryEvent, curTick());
+}
+
+void
+GpuTLB::doRetryParkedWrites()
+{
+    if (parkedWrites.empty())
+        return;
+
+    DPRINTF(GPUTLB, "doRetryParkedWrites: %lu parked write(s)\n",
+            parkedWrites.size());
+
+    // The driver upgraded the PTE to writable and flushed; drop the stale
+    // read-only TLB entries and page-walk cache so the re-issued access
+    // re-walks the now-writable PTE.
+    invalidateAll();
+    if (getWalker())
+        getWalker()->invalidatePWC();
+
+    std::list<PacketPtr> ready;
+    ready.swap(parkedWrites);
+    for (auto *pkt : ready) {
+        Addr page = roundDown(pkt->req->getVaddr(), VegaISA::PageBytes);
+        // Only one in-flight translation per page is allowed (issueTLBLookup
+        // panics on a duplicate return event). If a same-page access is already
+        // in flight, keep this one parked; it is drained when that one
+        // completes (see the write-success path in handleTranslationReturn).
+        if (translationReturnEvent.count(page)) {
+            parkedWrites.push_back(pkt);
+            continue;
+        }
+        issueTLBLookup(pkt);
+    }
 }
 
 void

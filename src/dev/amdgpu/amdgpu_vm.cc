@@ -126,6 +126,15 @@ AMDGPUVM::gartSize()
     return vmContext0.ptEnd - vmContext0.ptStart;
 }
 
+void
+AMDGPUVM::retryAllParkedWalks()
+{
+    for (auto *t : gpu_tlbs) {
+        t->getWalker()->retryParkedWalks();   // not-present demand faults
+        t->retryParkedWrites();               // write-protect (RO->RW) faults
+    }
+}
+
 uint16_t
 AMDGPUVM::vmidForBase(Addr base) const
 {
@@ -338,11 +347,7 @@ AMDGPUVM::writeMMIOGfx940Fault(PacketPtr pkt, Addr offset)
     // (re)installed PTEs and flushed the TLB, so re-run any parked page walks.
     if (offset >= MI300X_VM_INVALIDATE_ENG0_REQ &&
         offset < (Addr)(MI300X_VM_INVALIDATE_ENG0_REQ + kInvalidateEngineCount)) {
-        DPRINTF(AMDGPUDevice, "VM_INVALIDATE REQ %#x -> retry parked walks\n",
-                offset);
-        for (auto *t : gpu_tlbs) {
-            t->getWalker()->retryParkedWalks();
-        }
+        retryAllParkedWalks();
         // Not "handled": let writeMMIO run any existing invalidate side-effects.
     }
 

@@ -653,6 +653,12 @@ AMDGPUDevice::writeDoorbell(PacketPtr pkt, Addr offset)
             panic("Write to unkown queue type!");
         }
     } else {
+        // xnack+: the driver rings the retry-CAM doorbell (an offset gem5 has
+        // no registered queue for) after fixing a recoverable fault, to tell
+        // the GPU to retry. Use any unknown doorbell as a retry trigger; it is
+        // a no-op when no walks are parked.
+        gpuvm.retryAllParkedWalks();
+
         warn("Unknown doorbell offset: %lx. Saving to pending doorbells.\n",
              offset);
 

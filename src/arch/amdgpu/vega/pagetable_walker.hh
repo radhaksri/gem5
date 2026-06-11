@@ -154,6 +154,7 @@ class Walker : public ClockedObject
     // are re-issued by retryParkedWalks() on a VM_INVALIDATE REQ.
     std::list<WalkerState *> parkedStates;
     static constexpr int kMaxFaultRetries = 8;
+    EventFunctionWrapper retryEvent;
     // State for functional accesses (only need one of these per walker)
     WalkerState funcState;
 
@@ -183,9 +184,15 @@ class Walker : public ClockedObject
 
     void invalidatePWC();
 
-    // xnack+ recoverable-fault park/retry.
+    // xnack+ recoverable-fault park/retry. retryParkedWalks() only schedules
+    // the retry on the event queue; doRetryParkedWalks() does the actual
+    // re-walk. Deferring avoids re-entering the walk/TLB/CU synchronously from
+    // inside the MMIO/doorbell handler that triggers the retry.
     void parkState(WalkerState *state);
     void retryParkedWalks();
+  private:
+    void doRetryParkedWalks();
+  public:
 
   protected:
     bool enable_pwc;
@@ -229,10 +236,13 @@ class Walker : public ClockedObject
             p.page_walk_cache_entries, p.pwc_replacement_policy,
             p.pwc_indexing_policy),
         port(name() + ".port", this),
+        retryEvent([this]{ doRetryParkedWalks(); },
+                   name() + ".retryParkedWalks"),
         funcState(this, nullptr, true),
         enable_pwc(p.enable_pwc), tlb(nullptr),
         requestorId(p.system->getRequestorId(this)),
-        deviceRequestorId(999), system(p.system)
+        deviceRequestorId(999),
+        system(p.system)
     {
         DPRINTF(GPUPTWalker, "Walker::Walker %p\n", this);
     }

@@ -35,6 +35,7 @@
 #include <list>
 #include <queue>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "arch/amdgpu/vega/pagetable.hh"
@@ -325,6 +326,25 @@ class GpuTLB : public ClockedObject
     void cleanup();
 
     EventFunctionWrapper cleanupEvent;
+
+  public:
+    /**
+     * xnack+ write-protect (read-then-write) recoverable fault. A write to a
+     * page the driver mapped read-only is parked here (the page-table walker
+     * can't see write mode — the FS page walk is issued as Read). On the retry
+     * trigger (retry-CAM doorbell / VM_INVALIDATE) the access is re-issued so it
+     * re-walks the now-writable PTE. retryParkedWrites() only schedules;
+     * doRetryParkedWrites() does the re-issue off the event queue.
+     */
+    void retryParkedWrites();
+
+  private:
+    void parkWrite(PacketPtr pkt);
+    void doRetryParkedWrites();
+    std::list<PacketPtr> parkedWrites;
+    std::unordered_map<Addr, int> writeRetryCount;
+    static constexpr int kMaxWriteRetries = 8;
+    EventFunctionWrapper writeRetryEvent;
 };
 
 } // namespace VegaISA
