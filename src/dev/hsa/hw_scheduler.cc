@@ -395,7 +395,15 @@ HWScheduler::unregisterQueue(uint64_t queue_id, int doorbellSize)
         hsaPP->getRegdListEntry(rl_idx)->qCntxt.qDesc = NULL;
         hsaPP->getRegdListEntry(rl_idx)->depSignalRdState.discardRead = true;
         hsaPP->getRegdListEntry(rl_idx)->depSignalRdState.resetSigVals();
-        assert(!hsaPP->getRegdListEntry(rl_idx)->aqlProcessEvent.scheduled());
+        // The HSA runtime permits destroying a queue before it is fully
+        // processed (see the "non-empty queue" warn above). When that happens
+        // the queue's AQL process event may still be scheduled; cancel it
+        // instead of asserting so the model does not abort. Exercised by
+        // rocrtst rocrtstFunc.Counted_Queue_Overflow_And_Wraparound_Test.
+        if (hsaPP->getRegdListEntry(rl_idx)->aqlProcessEvent.scheduled()) {
+            hsaPP->deschedule(
+                hsaPP->getRegdListEntry(rl_idx)->aqlProcessEvent);
+        }
         regdListMap.erase(al_idx);
         // A registered queue is released, let us try to map
         // a queue to that slot
