@@ -347,6 +347,17 @@ AMDGPUVM::writeMMIOGfx940Fault(PacketPtr pkt, Addr offset)
     // (re)installed PTEs and flushed the TLB, so re-run any parked page walks.
     if (offset >= MI300X_VM_INVALIDATE_ENG0_REQ &&
         offset < (Addr)(MI300X_VM_INVALIDATE_ENG0_REQ + kInvalidateEngineCount)) {
+        // A VM_INVALIDATE_REQ is a hardware TLB flush: the driver has
+        // (re)installed or migrated PTEs and expects stale GPU TLB entries to be
+        // dropped. Previously gem5 only retried parked walks here, leaving
+        // valid-but-stale entries -- including the per-CU instruction/SQC TLB --
+        // pointing at the old physical location of a migrated page. A later
+        // access then read stale memory: a stale instruction fetch decoded a
+        // garbage instruction whose register operand exceeded the kernel's
+        // allocation, tripping the SGPR/VGPR-out-of-range panic. Flush all TLBs
+        // (data + instruction, all CUs) to honor the invalidate, then re-run any
+        // parked walks against the fresh PTEs.
+        invalidateTLBs();
         retryAllParkedWalks();
         // Not "handled": let writeMMIO run any existing invalidate side-effects.
     }
