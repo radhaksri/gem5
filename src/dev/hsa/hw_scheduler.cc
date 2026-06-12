@@ -118,6 +118,12 @@ HWScheduler::registerNewQueue(uint64_t hostReadIndexPointer,
         aql_buf->setRdIdx(rd_idx);
         aql_buf->setWrIdx(rd_idx);
         aql_buf->setDispIdx(rd_idx);
+        // Align the host-side fetch pointers with the queue's resume point so
+        // that, after the doorbell sets writeIndex, getCommandsFromHost fetches
+        // exactly the unconsumed packets [rd_idx, writeIndex). The doorbell
+        // handler no longer resets readIndex, so it must be correct here.
+        q_desc->readIndex = rd_idx;
+        q_desc->writeIndex = rd_idx;
     }
     DPRINTF(HSAPacketProcessor, "Setting read index for %#lx to %ld\n",
                                 offset, rd_idx);
@@ -335,13 +341,16 @@ HWScheduler::write(Addr db_addr, uint64_t doorbell_reg)
         panic("Writing to a non-existing queue (db_offset %x)", db_addr);
     }
     uint32_t al_idx = dbMap[db_addr];
-    // Modify the write pointer
+    // Modify the write pointer. The doorbell carries (an upper bound on) the
+    // host write index, so all packets in [readIndex, writeIndex) should be
+    // fetched. Do NOT reset readIndex here: the host may enqueue several AQL
+    // packets (e.g. a BARRIER_AND followed by a kernel DISPATCH) and ring the
+    // doorbell only once. Forcing readIndex = writeIndex - 1 made gem5 fetch
+    // only the single last slot, so batched submissions stalled (the barrier
+    // and dispatch were never both processed). readIndex is initialized to the
+    // queue's resume point in registerNewQueue and advances as packets are
+    // consumed, which keeps remap/reuse correct.
     activeList[al_idx].qDesc->writeIndex = doorbell_reg;
-    // If a queue is unmapped and remapped (common in full system) the qDesc
-    // gets reused. Keep the readIndex up to date so that when the HSA packet
-    // processor gets commands from host, the correct entry is read after
-    // remapping.
-    activeList[al_idx].qDesc->readIndex = doorbell_reg - 1;
     DPRINTF(HSAPacketProcessor, "q %d readIndex %d writeIndex %d\n",
             al_idx, activeList[al_idx].qDesc->readIndex,
             activeList[al_idx].qDesc->writeIndex);
