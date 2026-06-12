@@ -787,9 +787,19 @@ SDMAEngine::copy(SDMAQueue *q, sdmaCopy *pkt)
 
     if (q->priv() && cur_vmid == 0) {
         if (!getDeviceAddress(pkt->source)) {
-            DPRINTF(SDMAEngine, "Getting GART addr for %lx\n", pkt->source);
+            DPRINTF(SDMAEngine, "Getting GART addr for src %lx\n", pkt->source);
             pkt->source = getGARTAddr(pkt->source);
-            DPRINTF(SDMAEngine, "GART addr %lx\n", pkt->source);
+            DPRINTF(SDMAEngine, "GART src addr %lx\n", pkt->source);
+        }
+        // Symmetric to the source: a host/system destination (e.g. the
+        // device->host destination of an HMM/SVM migration copy-back) must be
+        // resolved through the GART aperture too. Without this the dest user VA
+        // translates to paddr 0 and the copied bytes are lost, so migrated
+        // managed memory never reaches the CPU-visible page.
+        if (!getDeviceAddress(pkt->dest)) {
+            DPRINTF(SDMAEngine, "Getting GART addr for dst %lx\n", pkt->dest);
+            pkt->dest = getGARTAddr(pkt->dest);
+            DPRINTF(SDMAEngine, "GART dst addr %lx\n", pkt->dest);
         }
     }
 
