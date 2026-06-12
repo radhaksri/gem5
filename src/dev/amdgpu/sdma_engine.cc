@@ -692,7 +692,21 @@ SDMAEngine::decodeHeader(SDMAQueue *q, uint32_t header)
         decodeNext(q);
         } break;
       default: {
-        panic("Invalid SDMA packet.\n");
+        // An unknown opcode normally means a genuinely malformed stream, but
+        // under xnack it can also be a transient: if the SDMA ring page was not
+        // present, its functional translation sinks to paddr 0 (see
+        // UserTranslationGen::translate) and the bytes read here are garbage.
+        // Panicking would kill the whole model nondeterministically. Instead,
+        // warn and drain this queue (advance rptr to wptr) so the garbage is
+        // discarded and the model survives; the driver re-rings the doorbell to
+        // resubmit, by which point the ring page is resident.
+        warn_once("SDMA: invalid packet (opcode %#x) -- likely a not-present "
+                  "ring page sunk to 0; draining queue instead of panic\n",
+                  opcode);
+        // Drain: set the (relative) read pointer to the (relative) write
+        // pointer so decodeNext stops; the driver re-rings the doorbell later.
+        q->rptr(q->getWptr());
+        decodeNext(q);
         } break;
     }
 }

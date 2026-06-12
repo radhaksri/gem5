@@ -772,7 +772,24 @@ AMDGPUVM::UserTranslationGen::translate(Range &range) const
     Fault fault = walker->startFunctional(base, paddr, logBytes,
                                           BaseMMU::Mode::Read, system_bit);
     if (fault != NoFault) {
-        fatal("User translation fault");
+        // The page is not present (demand-paged under xnack). This is a
+        // functional (synchronous) walk on the SDMA/DMA path, which cannot
+        // demand-fault inline, so this used to fatal() and kill the model
+        // nondeterministically. Mirror the GART path's established cosim
+        // behavior: advance one page and sink to paddr 0 instead of aborting
+        // (the GART path notes that faulting here causes an unrecoverable
+        // crash). The dependent DMA byte(s) are then wrong; if the not-present
+        // page was an SDMA ring page, the subsequent packet decode sees garbage
+        // and is handled gracefully in decodeHeader's default case rather than
+        // panicking. Either way the simulation survives.
+        Addr next = roundUp(range.vaddr, (Addr)AMDGPU_USER_PAGE_SIZE);
+        if (next == range.vaddr)
+            next += AMDGPU_USER_PAGE_SIZE;
+        range.size = std::min(range.size, next - range.vaddr);
+        range.paddr = 0;
+        warn_once("UserTranslationGen: not-present user VA %#lx (vmid %d) -> "
+                  "sink to 0 (cosim; was fatal)\n", range.vaddr, vmid);
+        return;
     }
 
     // GPU page size is variable. Use logBytes to determine size.
