@@ -548,19 +548,40 @@ GpuTLB::handleTranslationReturn(Addr virt_page_addr,
     // the access is re-issued (see retryParkedWrites). Without this the access
     // would hit the fatal in pagingProtectionChecks.
     if (mode == BaseMMU::Write && !local_entry->writable() && gpuDevice) {
-        AMDGPUVM &vm = gpuDevice->getVM();
-        uint16_t vmid = vm.vmidForBase(vm.getPageTableBase(1));
-        if (gpuDevice->raiseVmFault(vmid, vaddr, /*write=*/true)) {
-            DPRINTF(GPUTLB, "write-protect fault parked vaddr=%#lx PTE=%#lx\n",
-                 vaddr, (uint64_t)local_entry->pte);
-            parkWrite(pkt);
-            // Free this translation attempt's bookkeeping (TLBEvent +
-            // outstandingReqs) without responding; the re-issued access will
-            // create fresh state.
-            cleanupQueue.push(virt_page_addr);
-            if (!cleanupEvent.scheduled())
-                schedule(cleanupEvent, curTick());
-            return;
+        Addr wpage = roundDown(vaddr, VegaISA::PageBytes);
+        if (writeRetryCount[wpage] >= kMaxWriteRetries) {
+            // Gave up: the driver never upgraded this managed page to writable
+            // (a known cosim managed-RMW limitation). Previously parkWrite
+            // dropped the packet here and never responded, so the waiting
+            // wavefront hung on vmcnt forever -- which stalls the kernel and
+            // hangs ROCr (the nondeterministic full-suite hang). Instead, force
+            // the cached entry writable and fall through to normal completion so
+            // the wavefront proceeds and the run finishes. The write lands on
+            // the existing mapping (data may be wrong) but the model no longer
+            // hangs.
+            warn_once("xnack: write to %#lx still read-only after %d retries; "
+                      "force-completing to avoid wavefront/ROCr hang\n",
+                      vaddr, kMaxWriteRetries);
+            writeRetryCount.erase(wpage);
+            local_entry->pte.w = 1;
+            // fall through to pagingProtectionChecks (now passes) + completion
+        } else {
+            AMDGPUVM &vm = gpuDevice->getVM();
+            uint16_t vmid = vm.vmidForBase(vm.getPageTableBase(1));
+            if (gpuDevice->raiseVmFault(vmid, vaddr, /*write=*/true)) {
+                DPRINTF(GPUTLB,
+                     "write-protect fault parked vaddr=%#lx PTE=%#lx\n",
+                     vaddr, (uint64_t)local_entry->pte);
+                ++writeRetryCount[wpage];
+                parkWrite(pkt);
+                // Free this translation attempt's bookkeeping (TLBEvent +
+                // outstandingReqs) without responding; the re-issued access will
+                // create fresh state.
+                cleanupQueue.push(virt_page_addr);
+                if (!cleanupEvent.scheduled())
+                    schedule(cleanupEvent, curTick());
+                return;
+            }
         }
     } else if (mode == BaseMMU::Write) {
         // Write succeeded (writable now) — clear any retry bookkeeping and
@@ -997,15 +1018,9 @@ GpuTLB::MemSidePort::recvReqRetry()
 void
 GpuTLB::parkWrite(PacketPtr pkt)
 {
-    Addr page = roundDown(pkt->req->getVaddr(), VegaISA::PageBytes);
-    int c = ++writeRetryCount[page];
-    if (c > kMaxWriteRetries) {
-        // INVESTIGATION: degrade instead of panic so the sim survives and the
-        // driver's migrate-on-write behavior can be inspected via dmesg.
-        warn("xnack: write to %#lx still read-only after %d retries; dropping",
-             pkt->req->getVaddr(), c);
-        return;
-    }
+    // Retry accounting and the give-up (force-complete) decision are handled by
+    // the caller in handleTranslationReturn; here we just park the packet to be
+    // re-issued when the driver upgrades the PTE and rings the retry doorbell.
     parkedWrites.push_back(pkt);
 }
 
