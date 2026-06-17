@@ -1052,6 +1052,17 @@ GpuTLB::doRetryParkedWrites()
     std::list<PacketPtr> ready;
     ready.swap(parkedWrites);
     for (auto *pkt : ready) {
+        // A force-completed write (give-up path in handleTranslationReturn)
+        // is converted to a response and sent back to the coalescer. Under
+        // heavy same-page read-then-write retrying (e.g. hipblaslt
+        // MatrixTransform.MultipleDevices) such a packet can still be present
+        // here; re-issuing it through the translation path would reach
+        // sendTimingReq and hit `assert(pkt->isRequest())`, aborting gem5 (which
+        // then breaks the vfio-user socket and crashes QEMU). It is already
+        // completed -- never re-issue it.
+        if (!pkt->isRequest()) {
+            continue;
+        }
         Addr page = roundDown(pkt->req->getVaddr(), VegaISA::PageBytes);
         // Only one in-flight translation per page is allowed (issueTLBLookup
         // panics on a duplicate return event). If a same-page access is already

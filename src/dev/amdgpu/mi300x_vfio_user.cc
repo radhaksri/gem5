@@ -325,10 +325,24 @@ MI300XVfioUser::processVfuEvents()
         // Fall through to process any messages already pending
     }
 
-    // Process pending messages
+    // Process pending messages, but only a bounded number per call. A guest
+    // that busy-waits (e.g. ROCr signal polling with HSA_ENABLE_INTERRUPT=0)
+    // streams vfio-user MMIO requests continuously, so vfu_run_ctx() would
+    // keep returning 0 ("processed a message") and an unbounded loop here
+    // never returns to gem5's event queue -> curTick() can never advance ->
+    // the pending GPU kernel-completion event never fires -> the signal the
+    // guest is polling is never written -> permanent livelock (observed on
+    // large device fills; small ones finish before the guest enters a
+    // sustained poll). Cap the batch so we yield back to the event queue;
+    // remaining messages are picked up by the PollEvent / keepalive.
+    constexpr int kMaxMsgsPerCall = 1024;
+    int processed = 0;
     while (true) {
         int ret = vfu_run_ctx(vfuCtx);
         if (ret == 0) {
+            if (++processed >= kMaxMsgsPerCall) {
+                break; // yield to the event queue so sim time can advance
+            }
             continue; // Processed a message, try next
         }
         if (ret < 0) {

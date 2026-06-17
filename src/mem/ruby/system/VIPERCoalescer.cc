@@ -297,6 +297,20 @@ VIPERCoalescer::invTCP()
     // Walk the cache
     for (int i = 0; i < size; i++) {
         Addr addr = m_dataCache_ptr->getAddressAtIdx(i);
+        // Skip invalid/not-present blocks. getAddressAtIdx() returns 0 for
+        // any entry that is null, Invalid, or NotPresent. On a TCP that is
+        // not completely full (the common case, and always so at the first
+        // kernel launch when the cache is empty) every such block aliases
+        // line address 0. Enqueuing a REPLACEMENT for each one makes the
+        // GPU_VIPER-TCP mandatory queue (block_on="LineAddress") stall every
+        // duplicate behind the first, so their inv_invDone/invTCPCallback
+        // callbacks never fire, m_num_pending_invs never returns to 0, and the
+        // kernel-launch L1 invalidate never completes -> the dispatcher
+        // livelocks ("kernel N failed to launch, due to [40] pending
+        // invalidate requests"). Only valid lines actually need eviction.
+        if (addr == 0) {
+            continue;
+        }
         // Evict Read-only data
         RubyRequestType request_type = RubyRequestType_REPLACEMENT;
         std::shared_ptr<RubyRequest> msg = std::make_shared<RubyRequest>(
@@ -314,6 +328,16 @@ VIPERCoalescer::invTCP()
     DPRINTF(GPUCoalescer,
             "There are %d Invalidatons outstanding after Cache Walk\n",
             m_num_pending_invs);
+
+    // If the cache held no valid lines there is nothing to invalidate and no
+    // per-block invTCPCallback will ever fire. Complete the kernel-launch
+    // invalidate request immediately so the dispatch can proceed; otherwise
+    // m_cache_inv_pkt would be left outstanding forever.
+    if (m_num_pending_invs == 0) {
+        std::vector<PacketPtr> pkt_list { m_cache_inv_pkt };
+        m_cache_inv_pkt = nullptr;
+        completeHitCallback(pkt_list);
+    }
 }
 
 void
