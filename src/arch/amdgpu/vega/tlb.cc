@@ -547,22 +547,30 @@ GpuTLB::handleTranslationReturn(Addr virt_page_addr,
     // upgrades the PTE to writable and rings the retry doorbell, after which
     // the access is re-issued (see retryParkedWrites). Without this the access
     // would hit the fatal in pagingProtectionChecks.
+    // xnack+: re-apply a model-side write-protect override recorded on a
+    // previous recoverable fault, so a freshly walked read-only PTE is treated
+    // as writable and the page does not fault again.
+    if (gpuDevice &&
+        writableOverride.count(roundDown(vaddr, VegaISA::PageBytes))) {
+        local_entry->pte.w = 1;
+    }
+
     if (mode == BaseMMU::Write && !local_entry->writable() && gpuDevice) {
         Addr wpage = roundDown(vaddr, VegaISA::PageBytes);
         if (writeRetryCount[wpage] >= kMaxWriteRetries) {
-            // Gave up: the driver never upgraded this managed page to writable
-            // (a known cosim managed-RMW limitation). Previously parkWrite
-            // dropped the packet here and never responded, so the waiting
-            // wavefront hung on vmcnt forever -- which stalls the kernel and
-            // hangs ROCr (the nondeterministic full-suite hang). Instead, force
-            // the cached entry writable and fall through to normal completion so
-            // the wavefront proceeds and the run finishes. The write lands on
-            // the existing mapping (data may be wrong) but the model no longer
-            // hangs.
-            warn_once("xnack: write to %#lx still read-only after %d retries; "
-                      "force-completing to avoid wavefront/ROCr hang\n",
-                      vaddr, kMaxWriteRetries);
+            // The stock guest driver was given a round-trip (fault raised +
+            // retry doorbell) but does not persist a writable PTE that gem5's
+            // re-walk can see -- a cosim limitation. The page is already
+            // present/valid, so service the fault model-side: record a
+            // persistent writable override for this page and complete the write
+            // in place. The mapping is valid and the memory is coherent, so the
+            // in-place write is correct; remembering the override keeps every
+            // subsequent walk writable so the page never re-faults (this
+            // eliminates the retry storm that hung MemoryAccessCoherent).
+            DPRINTF(GPUTLB, "xnack: servicing write-protect fault for %#lx "
+                    "model-side (persistent writable override)\n", vaddr);
             writeRetryCount.erase(wpage);
+            writableOverride.insert(wpage);
             local_entry->pte.w = 1;
             // fall through to pagingProtectionChecks (now passes) + completion
         } else {

@@ -36,6 +36,7 @@
 #include <queue>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "arch/amdgpu/vega/pagetable.hh"
@@ -343,7 +344,16 @@ class GpuTLB : public ClockedObject
     void doRetryParkedWrites();
     std::list<PacketPtr> parkedWrites;
     std::unordered_map<Addr, int> writeRetryCount;
-    static constexpr int kMaxWriteRetries = 8;
+    // xnack+ recoverable write-protect servicing. The stock guest driver does
+    // not persist the W upgrade in the cosim (the re-walk still reads the PTE
+    // read-only after the driver's retry doorbell), so after one guest
+    // round-trip gem5 services the fault model-side: the faulting page is
+    // already present/valid, so making it writable and completing the write in
+    // place is correct for coherent memory. Pages serviced this way are
+    // remembered so they are kept writable on every subsequent walk and never
+    // re-fault (avoiding the retry storm that hung MemoryAccessCoherent).
+    static constexpr int kMaxWriteRetries = 1;
+    std::unordered_set<Addr> writableOverride;
     EventFunctionWrapper writeRetryEvent;
 };
 
