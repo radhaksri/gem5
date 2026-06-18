@@ -175,6 +175,16 @@ class SDMAEngine : public DmaVirtDevice
     // Standalone gem5 GPU FS uses 1e9 for timing accuracy.
     static constexpr Tick sdma_delay = 1000;
 
+    // Cosim safety cap for POLL_REGMEM "poll forever" (retryCount == 0xfff).
+    // On HW the awaited fence/semaphore is eventually written; in the cosim the
+    // polled address can translate to a not-present user page that sinks to 0
+    // (UserTranslationGen), so the value never changes and the poll loops
+    // forever, pinning gem5 at 100% CPU and freezing curTick (the rocrtst
+    // full-suite "hang"). Cap the poll-forever case so it gives up gracefully
+    // instead of livelocking. Generous enough for legitimate fences that a
+    // co-running engine will satisfy within this many polls.
+    static constexpr int kMaxCosimPoll = 100000;
+
   public:
     SDMAEngine(const SDMAEngineParams &p);
 

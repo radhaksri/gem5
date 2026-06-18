@@ -1141,9 +1141,15 @@ SDMAEngine::pollRegMemValue(SDMAQueue *q, uint32_t header, sdmaPollRegMem *pkt,
     const uint32_t masked_value = value & pkt->mask;
     const uint32_t masked_ref = pkt->ref & pkt->mask;
 
+    // Cosim safety: bound the "poll forever" (0xfff) case so a value stuck at
+    // the not-present sink (0) cannot livelock gem5. See kMaxCosimPoll.
+    const bool poll_forever = (pkt->retryCount == 0xfff);
+    const bool keep_polling =
+        (count < (pkt->retryCount + 1) && !poll_forever) ||
+        (poll_forever && count < kMaxCosimPoll);
+
     if (!pollRegMemFunc(masked_value, masked_ref, prm_header.func) &&
-        ((count < (pkt->retryCount + 1) && pkt->retryCount != 0xfff) ||
-         pkt->retryCount == 0xfff)) {
+        keep_polling) {
         if (prm_header.mode == 1) {
             DPRINTF(SDMAEngine,
                     "SDMA polling mem addr %p, val %#x ref %#x mask %#x.\n",
@@ -1184,6 +1190,13 @@ SDMAEngine::pollRegMemValue(SDMAQueue *q, uint32_t header, sdmaPollRegMem *pkt,
             schedule(cb, curTick() + sdma_delay);
         }
     } else {
+        if (poll_forever && count >= kMaxCosimPoll &&
+            !pollRegMemFunc(masked_value, masked_ref, prm_header.func)) {
+            warn_once("SDMA POLL_REGMEM poll-forever hit cosim cap %d "
+                      "(addr %#lx val %#x ref %#x mask %#x); giving up to avoid "
+                      "livelock (cosim not-present-page sink)\n",
+                      kMaxCosimPoll, pkt->address, value, pkt->ref, pkt->mask);
+        }
         if (prm_header.mode == 1) {
             DPRINTF(SDMAEngine,
                     "SDMA polling mem addr %p, val %#x ref %#x done.\n",
